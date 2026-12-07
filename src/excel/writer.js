@@ -729,21 +729,116 @@ export function downloadWorkbook(workbook, filename, options) {
   }, 2000);
 }
 
+function comparisonColumnWidth(label) {
+  return { wch: Math.min(28, Math.max(10, String(label || '').length + 2)) };
+}
+
+function aeCellFormat(column, value) {
+  if (!column) return null;
+  if (DATE_COMPARE_IDS[column.id] && value instanceof Date) return 'dd/mm/yyyy';
+  if (typeof value === 'number') return getNumberFormat(column.id, value);
+  return null;
+}
+
+function dynamicCellFormat(column, value) {
+  if (!column || value == null || value === '') return null;
+  if (column.type === 'date') return typeof value === 'number' ? 'dd/mm/yyyy' : null;
+  if (typeof value !== 'number') return null;
+  if (column.type === 'currency') return '\u00a3#,##0;-\u00a3#,##0';
+  if (column.type === 'percentage') return '0.00%';
+  if (column.type === 'number') return Math.abs(value - Math.round(value)) < 1e-9 ? '#,##0' : '0.00';
+  return null;
+}
+
+function paintComparisonSheet(ws, metaRows, columns, resolveFormat) {
+  var range = XLSX.utils.decode_range(ws['!ref']);
+  for (var c = range.s.c; c <= range.e.c; c += 1) {
+    var addr = XLSX.utils.encode_cell({ r: 0, c: c });
+    if (!ws[addr]) continue;
+    ws[addr].s = {
+      fill: { patternType: 'solid', fgColor: { rgb: '002060' } },
+      font: { bold: true, color: { rgb: 'FFFFFF' }, name: 'Calibri', sz: 11 },
+      alignment: { vertical: 'center', wrapText: true },
+    };
+  }
+  for (var m = 0; m < metaRows.length; m += 1) {
+    var meta = metaRows[m];
+    for (var cc = range.s.c; cc <= range.e.c; cc += 1) {
+      var cellAddr = XLSX.utils.encode_cell({ r: meta.r, c: cc });
+      if (!ws[cellAddr]) ws[cellAddr] = { t: 's', v: '' };
+      var column = cc >= 5 ? columns[cc - 5] : null;
+      var changed = !!(meta.highlight && column && meta.changedFields.indexOf(column.id) !== -1);
+      ws[cellAddr].s = {
+        fill: { patternType: 'solid', fgColor: { rgb: changed ? 'FFF3BF' : meta.fill } },
+        font: { name: 'Calibri', sz: 10, bold: !!meta.bold },
+      };
+      var fmt = resolveFormat(column, ws[cellAddr].v);
+      if (!fmt) continue;
+      ws[cellAddr].z = fmt;
+      ws[cellAddr].s.numFmt = fmt;
+      if (ws[cellAddr].v instanceof Date) ws[cellAddr].t = 'd';
+    }
+  }
+}
+
+function paintChangeSummary(ws) {
+  for (var sc = 0; sc < 4; sc += 1) {
+    var addr = XLSX.utils.encode_cell({ r: 0, c: sc });
+    if (!ws[addr]) continue;
+    ws[addr].s = {
+      fill: { patternType: 'solid', fgColor: { rgb: '002060' } },
+      font: { bold: true, color: { rgb: 'FFFFFF' } },
+    };
+  }
+  ws['!views'] = [{ state: 'frozen', ySplit: 1, topLeftCell: 'A2', activeCell: 'A2' }];
+  if (ws['!ref']) ws['!autofilter'] = { ref: ws['!ref'] };
+}
+
+export function renderComparisonWorkbook(spec, resolveFormat) {
+  var columns = spec.columns || [];
+  var headers = ['Status', 'Property', 'Unit', 'Version', 'Changes'].concat(columns.map(function (column) {
+    return column.label;
+  }));
+  var aoa = [headers];
+  var metaRows = [];
+  (spec.rows || []).forEach(function (row) {
+    var line = [row.status, row.property, row.unit, row.version, row.changes];
+    columns.forEach(function (column) {
+      var value = row.values ? row.values[column.id] : null;
+      line.push(value == null ? null : value);
+    });
+    aoa.push(line);
+    metaRows.push({
+      r: aoa.length - 1,
+      bold: !!row.bold,
+      fill: row.fill,
+      highlight: !!row.highlight,
+      changedFields: row.changedFields || [],
+    });
+  });
+  var wb = XLSX.utils.book_new();
+  var ws = XLSX.utils.aoa_to_sheet(aoa);
+  paintComparisonSheet(ws, metaRows, columns, resolveFormat || function () { return null; });
+  ws['!views'] = [{ state: 'frozen', ySplit: 1, topLeftCell: 'A2', activeCell: 'A2' }];
+  ws['!autofilter'] = { ref: ws['!ref'] };
+  ws['!cols'] = headers.map(function (header) { return comparisonColumnWidth(header); });
+  XLSX.utils.book_append_sheet(wb, ws, 'TS Comparison');
+
+  var summaryAoa = [['Status', 'Property', 'Unit', 'Changed Fields']].concat(spec.summary || []);
+  var ws2 = XLSX.utils.aoa_to_sheet(summaryAoa);
+  paintChangeSummary(ws2);
+  XLSX.utils.book_append_sheet(wb, ws2, 'Change Summary');
+  return wb;
+}
+
 /**
  * Builds the TS Comparison workbook (comparison rows + change summary sheet).
  * Kept here so XLSX stays confined to the excel/ modules.
  */
 export function buildCompareWorkbook(result) {
-  var cols = result.columns;
-  var headers = ['Status', 'Property', 'Unit', 'Version', 'Changes'].concat(
-    cols.map(function (c) {
-      return c.label;
-    })
-  );
-
-  var aoa = [headers];
-  var metaRows = []; // track styling: {r, status, version, changedFields}
-
+  var cols = result.columns || [];
+  var rows = [];
+  var summary = [];
   for (var i = 0; i < result.pairs.length; i += 1) {
     var pair = result.pairs[i];
     var changesText =
@@ -756,113 +851,41 @@ export function buildCompareWorkbook(result) {
             : pair.status === 'ambiguous'
               ? 'Ambiguous match key'
               : '';
-
-    var pushVersion = function (version, record) {
-      var row = [
-        version === 'current' ? pair.status.toUpperCase() : '',
-        pair.propertyName,
-        pair.unitName,
-        version.toUpperCase(),
-        version === 'current' ? changesText : '',
-      ];
+    var fill = pair.status === 'new' ? 'F3FAF6' : pair.status === 'removed' ? 'FFF7F6' : '';
+    function pushVersion(version, record) {
+      var values = {};
       for (var c = 0; c < cols.length; c += 1) {
-        row.push(record ? record.values[cols[c].id] : null);
+        values[cols[c].id] = record ? record.values[cols[c].id] : null;
       }
-      aoa.push(row);
-      metaRows.push({
-        r: aoa.length - 1,
-        status: pair.status,
-        version: version,
+      rows.push({
+        status: version === 'current' ? pair.status.toUpperCase() : '',
+        property: pair.propertyName,
+        unit: pair.unitName,
+        version: version.toUpperCase(),
+        changes: version === 'current' ? changesText : '',
+        values: values,
+        bold: version === 'current',
+        fill: fill || (version === 'current' ? 'F7F9FC' : 'FFFFFF'),
+        highlight: pair.status === 'changed',
         changedFields: pair.changedFields || [],
       });
-    };
+    }
     pushVersion('current', pair.current);
     pushVersion('previous', pair.previous);
-  }
-
-  var wb = XLSX.utils.book_new();
-  var ws = XLSX.utils.aoa_to_sheet(aoa);
-
-  // Style header + rows
-  var range = XLSX.utils.decode_range(ws['!ref']);
-  for (var c = range.s.c; c <= range.e.c; c += 1) {
-    var addr = XLSX.utils.encode_cell({ r: 0, c: c });
-    if (!ws[addr]) continue;
-    ws[addr].s = {
-      fill: { patternType: 'solid', fgColor: { rgb: '002060' } },
-      font: { bold: true, color: { rgb: 'FFFFFF' }, name: 'Calibri', sz: 11 },
-      alignment: { vertical: 'center', wrapText: true },
-    };
-  }
-
-  for (var m = 0; m < metaRows.length; m += 1) {
-    var meta = metaRows[m];
-    var fill =
-      meta.status === 'new'
-        ? 'F3FAF6'
-        : meta.status === 'removed'
-          ? 'FFF7F6'
-          : meta.version === 'current'
-            ? 'F7F9FC'
-            : 'FFFFFF';
-    for (var cc = range.s.c; cc <= range.e.c; cc += 1) {
-      var cellAddr = XLSX.utils.encode_cell({ r: meta.r, c: cc });
-      if (!ws[cellAddr]) ws[cellAddr] = { t: 's', v: '' };
-      var colId = cc >= 5 ? cols[cc - 5].id : null;
-      var changed =
-        meta.status === 'changed' && colId && meta.changedFields.indexOf(colId) !== -1;
-      ws[cellAddr].s = {
-        fill: {
-          patternType: 'solid',
-          fgColor: { rgb: changed ? 'FFF3BF' : fill },
-        },
-        font: { name: 'Calibri', sz: 10, bold: meta.version === 'current' },
-      };
-      if (colId && DATE_COMPARE_IDS[colId] && ws[cellAddr].v instanceof Date) {
-        ws[cellAddr].t = 'd';
-        ws[cellAddr].z = 'dd/mm/yyyy';
-        ws[cellAddr].s.numFmt = 'dd/mm/yyyy';
-      } else if (colId && typeof ws[cellAddr].v === 'number') {
-        var fmt = getNumberFormat(colId, ws[cellAddr].v);
-        if (fmt) {
-          ws[cellAddr].z = fmt;
-          ws[cellAddr].s.numFmt = fmt;
-        }
-      }
-    }
-  }
-
-  ws['!views'] = [{ state: 'frozen', ySplit: 1, topLeftCell: 'A2', activeCell: 'A2' }];
-  ws['!autofilter'] = { ref: ws['!ref'] };
-  ws['!cols'] = headers.map(function (h) {
-    return { wch: Math.min(28, Math.max(10, String(h).length + 2)) };
-  });
-  XLSX.utils.book_append_sheet(wb, ws, 'TS Comparison');
-
-  // Change Summary sheet
-  var summaryAoa = [['Status', 'Property', 'Unit', 'Changed Fields']];
-  for (var si = 0; si < result.pairs.length; si += 1) {
-    var sp = result.pairs[si];
-    summaryAoa.push([
-      sp.status.toUpperCase(),
-      sp.propertyName,
-      sp.unitName,
-      sp.changedLabels.join('; '),
+    summary.push([
+      pair.status.toUpperCase(),
+      pair.propertyName,
+      pair.unitName,
+      pair.changedLabels.join('; '),
     ]);
   }
-  var ws2 = XLSX.utils.aoa_to_sheet(summaryAoa);
-  for (var sc = 0; sc < 4; sc += 1) {
-    var saddr = XLSX.utils.encode_cell({ r: 0, c: sc });
-    if (ws2[saddr]) {
-      ws2[saddr].s = {
-        fill: { patternType: 'solid', fgColor: { rgb: '002060' } },
-        font: { bold: true, color: { rgb: 'FFFFFF' } },
-      };
-    }
-  }
-  ws2['!views'] = [{ state: 'frozen', ySplit: 1, topLeftCell: 'A2', activeCell: 'A2' }];
-  ws2['!autofilter'] = { ref: ws2['!ref'] };
-  XLSX.utils.book_append_sheet(wb, ws2, 'Change Summary');
+  return renderComparisonWorkbook({
+    columns: cols.map(function (column) { return { id: column.id, label: column.label }; }),
+    rows: rows,
+    summary: summary,
+  }, aeCellFormat);
+}
 
-  return wb;
+export function buildDynamicComparisonWorkbook(spec) {
+  return renderComparisonWorkbook(spec, dynamicCellFormat);
 }

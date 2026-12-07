@@ -38,9 +38,15 @@ function canHover() {
   return window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 }
 
+var bindNewGuides = function () {};
+
+export function refreshUploadGuides(root) {
+  bindNewGuides(root || document);
+}
+
 export function setupUploadGuides() {
   var triggers = Array.prototype.slice.call(document.querySelectorAll('[data-upload-guide]'));
-  if (!triggers.length) return;
+  if (!triggers.length && !document.getElementById('app')) return;
 
   var popover = document.createElement('div');
   popover.id = 'upload-guide';
@@ -92,7 +98,7 @@ export function setupUploadGuides() {
   var hoverCapable = canHover();
 
   function setExpanded(kind) {
-    triggers.forEach(function (trigger) {
+    document.querySelectorAll('[data-upload-guide]').forEach(function (trigger) {
       trigger.setAttribute('aria-expanded', trigger.dataset.uploadGuide === kind ? 'true' : 'false');
     });
   }
@@ -236,7 +242,10 @@ export function setupUploadGuides() {
     }, 160);
   }
 
-  triggers.forEach(function (trigger) {
+  var boundGuides = new WeakSet();
+  function bindTrigger(trigger) {
+    if (!trigger || boundGuides.has(trigger)) return;
+    boundGuides.add(trigger);
     var kind = trigger.dataset.uploadGuide;
     trigger.addEventListener('mouseenter', function () {
       scheduleShow(kind, trigger);
@@ -255,7 +264,12 @@ export function setupUploadGuides() {
       open(kind, trigger, true);
       if (event.detail === 0) popover.focus();
     });
-  });
+  }
+  bindNewGuides = function (root) {
+    var scope = root && root.querySelectorAll ? root : document;
+    scope.querySelectorAll('[data-upload-guide]').forEach(bindTrigger);
+  };
+  triggers.forEach(bindTrigger);
 
   popover.tabIndex = -1;
   popover.addEventListener('pointerdown', function () {

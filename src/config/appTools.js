@@ -1,6 +1,6 @@
 /**
- * Top-level application tools. The Standardiser / TS Compare switcher
- * renders from this list. Add an entry here when a new primary tool exists.
+ * Top-level application tools. The segmented switcher renders from this list.
+ * `compare` remains the original Argus Enterprise comparison.
  */
 export const APP_TOOLS = [
   {
@@ -12,12 +12,20 @@ export const APP_TOOLS = [
     description: 'Create standardised valuation schedules',
   },
   {
+    id: 'client-compare',
+    mode: 'client-compare',
+    buttonId: 'mode-client-compare-btn',
+    viewId: 'view-client-compare',
+    label: 'TS Compare',
+    description: 'Compare client tenancy schedules',
+  },
+  {
     id: 'compare',
     mode: 'compare',
     buttonId: 'mode-compare-btn',
     viewId: 'view-compare',
-    label: 'TS Compare',
-    description: 'Compare current and previous tenancy schedules',
+    label: 'AE Valuation Change',
+    description: 'Compare AE valuation periods',
   },
 ];
 

@@ -3,8 +3,9 @@ import { parseSourceFile } from '../excel/parser.js';
 import { normaliseJoinValue } from '../excel/parser.js';
 import { buildCompareWorkbook, downloadWorkbook } from '../excel/writer.js';
 import { COMPARE_STATE } from '../state.js';
-import { escapeHtml, formatCount, qs } from '../ui/common.js';
+import { formatCount, qs } from '../ui/common.js';
 import { formatCompareDisplay, runTenancyCompare } from './engine.js';
+import { comparisonTableHtml, summaryCardsHtml } from './resultsView.js';
 
 function setupCompareDropzone(dropzone) {
   var role = dropzone.dataset.compareRole;
@@ -148,30 +149,16 @@ function refreshCompareUi() {
 }
 
 function renderCompareSummary(summary) {
-  var el = document.getElementById('compare-summary');
-  var cards = [
-    ['Current TS', summary.currentUnits, ''],
-    ['Previous TS', summary.previousUnits, ''],
-    ['Matched', summary.matched, ''],
-    ['Changed', summary.changed, 'stat-changed'],
-    ['Unchanged', summary.unchanged, ''],
-    ['New Units', summary.newUnits, 'stat-new'],
-    ['Removed Units', summary.removedUnits, 'stat-removed'],
-    ['Ambiguous', summary.ambiguous, 'stat-ambiguous'],
-  ];
-  el.innerHTML = cards
-    .map(function (c) {
-      return (
-        '<div class="compare-stat ' +
-        c[2] +
-        '"><span class="label">' +
-        escapeHtml(c[0]) +
-        '</span><span class="value">' +
-        formatCount(c[1]) +
-        '</span></div>'
-      );
-    })
-    .join('');
+  document.getElementById('compare-summary').innerHTML = summaryCardsHtml([
+    { label: 'Current TS', value: summary.currentUnits },
+    { label: 'Previous TS', value: summary.previousUnits },
+    { label: 'Matched', value: summary.matched },
+    { label: 'Changed', value: summary.changed, tone: 'stat-changed' },
+    { label: 'Unchanged', value: summary.unchanged },
+    { label: 'New Units', value: summary.newUnits, tone: 'stat-new' },
+    { label: 'Removed Units', value: summary.removedUnits, tone: 'stat-removed' },
+    { label: 'Ambiguous', value: summary.ambiguous, tone: 'stat-ambiguous' },
+  ]);
 }
 
 function pairMatchesFilter(pair, filter, search) {
@@ -200,129 +187,51 @@ function pairMatchesFilter(pair, filter, search) {
   return true;
 }
 
-function statusBadge(status) {
-  var label = status.toUpperCase();
-  return '<span class="badge badge-' + status + '">' + escapeHtml(label) + '</span>';
-}
-
-function renderCompareTable() {
-  var result = COMPARE_STATE.result;
-  if (!result || !result.ok) return;
-
-  var head = document.getElementById('compare-table-head');
-  var body = document.getElementById('compare-table-body');
-  var cols = result.columns;
-
-  var stickyHeaders =
-    '<th class="sticky-col sticky-0">Status</th>' +
-    '<th class="sticky-col sticky-1">Property</th>' +
-    '<th class="sticky-col sticky-2">Unit</th>' +
-    '<th class="sticky-col sticky-3">Version</th>' +
-    '<th>Changes</th>';
-  for (var i = 0; i < cols.length; i += 1) {
-    stickyHeaders += '<th>' + escapeHtml(cols[i].label) + '</th>';
-  }
-  head.innerHTML = '<tr>' + stickyHeaders + '</tr>';
-
-  var filter = COMPARE_STATE.filter || 'changed';
-  var search = COMPARE_STATE.search || '';
-  var htmlRows = '';
-  var lastPropertyKey = null;
-
-  for (var p = 0; p < result.pairs.length; p += 1) {
-    var pair = result.pairs[p];
+function aeViewPairs(result, filter, search) {
+  var pairs = [];
+  for (var i = 0; i < result.pairs.length; i += 1) {
+    var pair = result.pairs[i];
     if (!pairMatchesFilter(pair, filter, search)) continue;
-
-    if (pair.propertyKey !== lastPropertyKey) {
-      lastPropertyKey = pair.propertyKey;
-      var pname =
-        pair.propertyName == null || pair.propertyName === ''
-          ? '(Blank Property)'
-          : String(pair.propertyName);
-      htmlRows +=
-        '<tr class="compare-property-band"><td colspan="' +
-        (5 + cols.length) +
-        '">' +
-        escapeHtml(pname) +
-        '</td></tr>';
+    function valuesOf(record) {
+      if (!record) return null;
+      var values = {};
+      result.columns.forEach(function (column) {
+        values[column.id] = formatCompareDisplay(record.values[column.id], column.id);
+      });
+      return { values: values };
     }
-
-    var changesText =
-      pair.status === 'changed'
-        ? pair.changedLabels.join(', ')
+    pairs.push({
+      status: pair.status,
+      propertyName: pair.propertyName,
+      unitName: pair.unitName,
+      propertyKey: pair.propertyKey,
+      changedFields: pair.changedFields || [],
+      changesText: pair.status === 'changed'
+        ? (pair.changedLabels || []).join(', ')
         : pair.status === 'new'
           ? 'New unit'
           : pair.status === 'removed'
             ? 'Removed unit'
             : pair.status === 'ambiguous'
               ? 'Ambiguous match key'
-              : '';
-
-    var rowHtml = function (version, record, isLastOfPair) {
-      var trClass =
-        'version-' +
-        version +
-        (pair.status === 'new' || pair.status === 'removed' || pair.status === 'ambiguous'
-          ? ' status-' + pair.status
-          : '') +
-        (isLastOfPair ? ' pair-sep' : '');
-      var versionBadge =
-        version === 'current'
-          ? '<span class="badge badge-current">CURRENT</span>'
-          : '<span class="badge badge-previous">PREVIOUS</span>';
-
-      var cells =
-        '<td class="sticky-col sticky-0">' +
-        (version === 'current' ? statusBadge(pair.status) : '') +
-        '</td>' +
-        '<td class="sticky-col sticky-1">' +
-        escapeHtml(pair.propertyName == null ? '' : String(pair.propertyName)) +
-        '</td>' +
-        '<td class="sticky-col sticky-2">' +
-        escapeHtml(pair.unitName == null ? '' : String(pair.unitName)) +
-        '</td>' +
-        '<td class="sticky-col sticky-3">' +
-        versionBadge +
-        '</td>' +
-        '<td>' +
-        (version === 'current' ? escapeHtml(changesText) : '') +
-        '</td>';
-
-      for (var c = 0; c < cols.length; c += 1) {
-        var col = cols[c];
-        var changed =
-          pair.status === 'changed' && pair.changedFields.indexOf(col.id) !== -1;
-        var raw = record ? record.values[col.id] : null;
-        var display;
-        if (!record) {
-          display =
-            '<span class="compare-empty">' +
-            (version === 'current'
-              ? 'Not present in current TS'
-              : 'Not present in previous TS') +
-            '</span>';
-        } else {
-          display = escapeHtml(formatCompareDisplay(raw, col.id));
-        }
-        cells +=
-          '<td class="' +
-          (changed ? 'cell-changed' : '') +
-          '">' +
-          display +
-          '</td>';
-      }
-      return '<tr class="' + trClass + '">' + cells + '</tr>';
-    };
-
-    htmlRows += rowHtml('current', pair.current, false);
-    htmlRows += rowHtml('previous', pair.previous, true);
+              : '',
+      current: valuesOf(pair.current),
+      previous: valuesOf(pair.previous),
+    });
   }
+  return pairs;
+}
 
-  body.innerHTML =
-    htmlRows ||
-    '<tr><td colspan="' +
-      (5 + cols.length) +
-      '" class="compare-empty">No units match the current filter/search.</td></tr>';
+function renderCompareTable() {
+  var result = COMPARE_STATE.result;
+  if (!result || !result.ok) return;
+  var html = comparisonTableHtml({
+    columns: result.columns,
+    pairs: aeViewPairs(result, COMPARE_STATE.filter || 'changed', COMPARE_STATE.search || ''),
+    filter: {},
+  });
+  document.getElementById('compare-table-head').innerHTML = html.head;
+  document.getElementById('compare-table-body').innerHTML = html.body;
 }
 
 function showCompareResult(result) {

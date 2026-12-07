@@ -34,7 +34,7 @@ const { parseSourceFile } = await vite.ssrLoadModule('/src/excel/parser.js');
 const { transformToSchedule } = await vite.ssrLoadModule('/src/standardiser/transform.js');
 const { transformToPropertySummary } = await vite.ssrLoadModule('/src/propertySummary/propertySummary.js');
 const { runTenancyCompare } = await vite.ssrLoadModule('/src/compare/engine.js');
-const { buildWorkbookFromModel, workbookToArrayBuffer } = await vite.ssrLoadModule('/src/excel/writer.js');
+const { buildWorkbookFromModel, workbookToArrayBuffer, buildCompareWorkbook } = await vite.ssrLoadModule('/src/excel/writer.js');
 const { buildPropertySummaryWorkbook } = await vite.ssrLoadModule('/src/propertySummary/propertySummaryExport.js');
 
 function asFile(bytes, name) {
@@ -1262,6 +1262,621 @@ try {
   const amParsed = runAssetManagementReview({ properties: amPortfolio.properties, horizonMonths: 12 });
   const parsedReview = amParsed.findings.filter(function (finding) { return finding.title === 'Upcoming Rent Review'; })[0];
   assert(parsedReview && parsedReview.contractedRent === 2500 && parsedReview.currentRent === 1800 && parsedReview.marketRent === 2100 && parsedReview.rentFreeMonths === 3 && parsedReview.reviewedRent === null && parsedReview.valuationLabel === '30/09/2026', 'parsed current files use the property valuation date and canonical rent fields ' + amParsed.findings.map(function (finding) { return finding.title; }).join(','));
+
+  const clientModules = {
+    workbook: await vite.ssrLoadModule('/src/clientCompare/workbook.js'),
+    fields: await vite.ssrLoadModule('/src/clientCompare/fields.js'),
+    mirror: await vite.ssrLoadModule('/src/clientCompare/mirror.js'),
+    values: await vite.ssrLoadModule('/src/clientCompare/values.js'),
+    extract: await vite.ssrLoadModule('/src/clientCompare/extract.js'),
+    engine: await vite.ssrLoadModule('/src/clientCompare/engine.js'),
+    ae: await vite.ssrLoadModule('/src/clientCompare/aeAdapter.js'),
+    exporter: await vite.ssrLoadModule('/src/clientCompare/exportWorkbook.js'),
+  };
+  const clientSource = readdirSync(resolve(root, 'src/clientCompare')).map(function (name) {
+    return readFileSync(resolve(root, 'src/clientCompare', name), 'utf8');
+  }).join('\n');
+  assert(!/\bfetch\s*\(/.test(clientSource) && clientSource.indexOf('localStorage') === -1 && clientSource.indexOf('indexedDB') === -1, 'client comparison stays in the browser');
+  assert(clientModules.ae.AE_STANDARD_SOURCES.review_date.section === 'Variable' && clientModules.ae.AE_STANDARD_SOURCES.review_date.field === 'Next Review', 'AE review date uses Variable Next Review');
+  assert(clientModules.ae.AE_STANDARD_SOURCES.lease_end.field === 'Lease Expiry' && clientModules.ae.AE_STANDARD_SOURCES.contracted_rent.section === 'General', 'AE lease end and contracted rent use the canonical sources');
+  assert(clientModules.ae.AE_STANDARD_SOURCES.property_id.field === 'External ID' && clientModules.ae.AE_STANDARD_SOURCES.unit_id.field === 'Suite', 'AE identifiers use External ID and Suite');
+
+  function clientBook(sheets) {
+    const book = XLSX.utils.book_new();
+    Object.keys(sheets).forEach(function (name) {
+      XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(sheets[name], { cellDates: true }), name);
+    });
+    return XLSX.write(book, { type: 'array', bookType: 'xlsx', cellDates: true });
+  }
+  const currentGrid = [
+    ['Property ID', 'Unit ID', 'Description', 'Area', 'Occupier', 'Start', 'End', 'Passing Rent'],
+    ['A', '001', 'Office', 100, 'Tenant Limited', '01/01/2024', '30/09/2026', '£125,000'],
+    ['B', '001', 'Store', 50, 'Other Tenant', '01/01/2024', '31/12/2028', 80000],
+  ];
+  const previousGrid = [
+    ['Notes', 'Property ID', 'Unit ID', 'Description', 'Area', 'Occupier', 'Start', 'End', 'Void', 'Passing Rent'],
+    ['', 'A', '001', 'Office', 100, 'TENANT LIMITED ', '2024-01-01', '30/09/2026', 0, 125000],
+    ['', 'B', '001', 'Store', 50, 'Other Tenant', '01/01/2024', '31/12/2028', 0, 80000],
+  ];
+  const currentModel = clientModules.workbook.readClientWorkbook(clientBook({
+    Summary: [['Portfolio'], ['Not the schedule']],
+    'Tenancy Schedule': currentGrid,
+    Notes: [['Comment']],
+  }), 'current.xlsx');
+  assert(clientModules.workbook.suggestSheetName(currentModel.sheetNames) === 'Tenancy Schedule', 'the tenancy worksheet is suggested when several sheets exist');
+  assert(clientModules.workbook.suggestSheetName(['Only sheet']) === 'Only sheet', 'a workbook with one worksheet selects it');
+  assert(clientModules.workbook.suggestSheetName(['Summary', 'Notes']) === '', 'several worksheets without one clear schedule stay unselected');
+  assert(clientSource.indexOf('Select a worksheet to enable column mapping.') !== -1, 'an unselected worksheet explains why column mapping is unavailable');
+  assert(clientSource.indexOf('Ready for column mapping') !== -1, 'a processed worksheet shows that column mapping is available');
+  assert(clientSource.indexOf('Select a worksheet first.') !== -1, 'disabled mapping controls explain that a worksheet is required');
+  const introModel = clientModules.workbook.readClientWorkbook(clientBook({
+    Schedule: [
+      ['Client portfolio'],
+      ['Valuation date 30 September 2026'],
+      [],
+      ['Property ID', 'Unit ID', 'Tenant Name', 'Lease End'],
+      ['A', '001', 'Tenant A', '31/12/2029'],
+    ],
+  }), 'intro.xlsx');
+  const introSheet = clientModules.workbook.getSheetMatrix(introModel, 'Schedule');
+  assert(clientModules.workbook.suggestHeader(introSheet).headerRow === 3, 'introductory rows are not treated as the header');
+  const currentSheet = clientModules.workbook.getSheetMatrix(currentModel, 'Tenancy Schedule');
+  const previousModel = clientModules.workbook.readClientWorkbook(clientBook({ Data: previousGrid }), 'previous.xlsx');
+  const previousSheet = clientModules.workbook.getSheetMatrix(previousModel, 'Data');
+  const currentColumns = clientModules.workbook.columnCatalogue(currentSheet, 0, null);
+  const previousColumns = clientModules.workbook.columnCatalogue(previousSheet, 0, null);
+  const clientFields = clientModules.fields.defaultComparisonFields();
+  function bind(list, id, columns, heading) {
+    const column = columns.filter(function (item) { return item.normalizedPrimary === heading; })[0];
+    const field = list.filter(function (item) { return item.id === id; })[0];
+    field.currentMapping = clientModules.fields.mappingFromColumn(column, 'manual', 'Tenancy Schedule', 0);
+  }
+  bind(clientFields, 'property_id', currentColumns, 'property id');
+  bind(clientFields, 'unit_id', currentColumns, 'unit id');
+  bind(clientFields, 'tenant_name', currentColumns, 'occupier');
+  bind(clientFields, 'lease_end', currentColumns, 'end');
+  bind(clientFields, 'contracted_rent', currentColumns, 'passing rent');
+  clientModules.mirror.applyMirror(clientFields, previousColumns, 'Data', 0, { force: false });
+  const mirroredRent = clientFields.filter(function (field) { return field.id === 'contracted_rent'; })[0].previousMapping;
+  const mirroredTenant = clientFields.filter(function (field) { return field.id === 'tenant_name'; })[0].previousMapping;
+  assert(mirroredTenant.columnLetter === 'F' && mirroredTenant.rawHeader === 'Occupier' && mirroredTenant.origin === 'mirrored', 'tenant mapping follows the heading, not the column letter');
+  assert(mirroredRent.columnLetter === 'J' && mirroredRent.origin === 'mirrored', 'rent mapping follows Passing Rent to its new column');
+  const override = clientModules.fields.mappingFromColumn(previousColumns[6], 'manual', 'Data', 0);
+  clientFields.filter(function (field) { return field.id === 'tenant_name'; })[0].previousMapping = override;
+  bind(clientFields, 'tenant_name', currentColumns, 'description');
+  clientModules.mirror.applyMirror(clientFields, previousColumns, 'Data', 0, { force: false });
+  assert(clientFields.filter(function (field) { return field.id === 'tenant_name'; })[0].previousMapping.columnLetter === override.columnLetter && clientFields.filter(function (field) { return field.id === 'tenant_name'; })[0].previousMapping.origin === 'manual', 'a manual previous mapping is not overwritten');
+  const moved = clientModules.workbook.retargetMapping({
+    columnIndex: 5, columnLetter: 'F', normalizedHeader: 'lease expiry', rawHeader: 'Lease Expiry', origin: 'manual',
+  }, [{ columnIndex: 5, columnLetter: 'F', rawHeader: 'Market Rent', normalizedHeader: 'market rent', normalizedPrimary: 'market rent', secondaryHeader: '' }], 'Notes', 0);
+  assert(moved.columnIndex == null && moved.confirm === true, 'a worksheet change does not keep a physical column whose heading changed');
+  const keptManual = clientModules.workbook.retargetMapping({
+    columnIndex: 0, columnLetter: 'A', normalizedHeader: 'property id', rawHeader: 'Property ID', origin: 'manual', sheetName: 'Old',
+  }, [{ columnIndex: 3, columnLetter: 'D', rawHeader: 'Property ID', normalizedHeader: 'property id', normalizedPrimary: 'property id', secondaryHeader: '' }], 'Schedule', 0);
+  assert(keptManual.columnIndex === 3 && keptManual.origin === 'manual' && keptManual.sheetName === 'Schedule', 'a worksheet change keeps a manual mapping when the heading still exists');
+  const parked = clientModules.workbook.retargetMapping({
+    columnIndex: 0, columnLetter: 'A', normalizedHeader: 'property id', rawHeader: 'Property ID', origin: 'manual',
+  }, [{ columnIndex: 1, columnLetter: 'B', rawHeader: 'Other', normalizedHeader: 'other', normalizedPrimary: 'other', secondaryHeader: '' }], 'Notes', 0);
+  assert(parked.columnIndex == null && parked.confirm === true && parked.normalizedHeader === 'property id', 'an unresolved mapping keeps its heading for the next worksheet');
+  const restored = clientModules.workbook.retargetMapping(parked, [{ columnIndex: 2, columnLetter: 'C', rawHeader: 'Property ID', normalizedHeader: 'property id', normalizedPrimary: 'property id', secondaryHeader: '' }], 'Schedule', 0);
+  assert(restored.columnIndex === 2 && restored.origin === 'manual' && restored.confirm === false, 'selecting a worksheet restores a mapping by its heading');
+  const activeSource = { sheetReady: true, sheetName: 'Data', workbookId: 3, model: { sheetNames: ['Data', 'Notes'] } };
+  const activeMapping = Object.assign(clientModules.fields.mappingFromColumn({ columnIndex: 0, columnLetter: 'A', rawHeader: 'Property ID', normalizedHeader: 'property id' }, 'manual', 'Data', 0), { workbookId: 3 });
+  assert(clientModules.fields.clientMappingActive(activeMapping, activeSource), 'a mapping counts when it belongs to the selected worksheet and workbook');
+  assert(clientModules.fields.clientMappingActive(Object.assign({}, activeMapping, { columnIndex: 0 }), activeSource), 'column A remains a valid mapping');
+  assert(!clientModules.fields.clientMappingActive(activeMapping, Object.assign({}, activeSource, { sheetReady: false, sheetName: '' })), 'a mapping does not count before a worksheet is selected');
+  assert(!clientModules.fields.clientMappingActive(activeMapping, Object.assign({}, activeSource, { workbookId: 4 })), 'a mapping from a replaced workbook does not count');
+  assert(!clientModules.fields.clientMappingActive(activeMapping, Object.assign({}, activeSource, { sheetName: 'Notes' })), 'a mapping from another worksheet does not count');
+  assert(!clientModules.fields.worksheetReady(Object.assign({}, activeSource, { sheetReady: false })), 'worksheet readiness requires the sheet to be loaded');
+
+  function valueOf(raw, type, display) {
+    return clientModules.values.interpretValue(raw, type, display == null ? raw : display);
+  }
+  assert(clientModules.values.differenceBetween(valueOf('Tenant Limited', 'text'), valueOf('TENANT LIMITED ', 'text'), 'text') === null, 'text comparison ignores case and outer space');
+  assert(clientModules.values.differenceBetween(valueOf('£125,000', 'currency', '£125,000'), valueOf(125000, 'currency', 125000), 'currency') === null, 'currency formats compare as the same amount');
+  assert(clientModules.values.differenceBetween(valueOf('30/09/2026', 'date'), valueOf(new Date(Date.UTC(2026, 8, 30)), 'date', ''), 'date') === null, 'UK and UTC dates compare equal');
+  const localAugust = clientModules.values.parseDateValue(new Date(2022, 7, 1), '01/08/2022');
+  assert(localAugust && localAugust.toISOString() === '2022-08-01T00:00:00.000Z', 'an Excel local date of 1 August 2022 is not shifted to 31 July');
+  const augustSerial = clientModules.values.excelDateSerial(localAugust);
+  const taw = clientModules.values.interpretValue('TAW', 'date', 'TAW');
+  const tawAgain = clientModules.values.interpretValue('TAW', 'date', 'TAW');
+  const otherText = clientModules.values.interpretValue('TBD', 'date', 'TBD');
+  assert(clientModules.values.differenceBetween(taw, tawAgain, 'date') === null, 'identical TAW text is not reported as a date difference');
+  assert(clientModules.values.differenceBetween(taw, otherText, 'date').kind === 'invalid', 'different non-date contractual text remains a difference');
+  assert(clientModules.values.differenceBetween(taw, clientModules.values.interpretValue('', 'date', ''), 'date'), 'TAW is not treated as a blank date');
+  assert(clientModules.values.differenceBetween(valueOf(null, 'currency', ''), valueOf(0, 'currency', 0), 'currency').kind === 'value', 'a blank amount is not treated as zero');
+  assert(clientModules.values.compositeKey('A', '001') !== clientModules.values.compositeKey('B', '001'), 'the same unit id in two properties stays distinct');
+
+  function recordsFrom(model, sheetName, fields, side) {
+    const matrix = clientModules.workbook.getSheetMatrix(model, sheetName);
+    const view = fields.map(function (field) {
+      return { id: field.id, type: field.type === 'identifier' ? 'identifier' : field.type, role: field.role, mapping: field[side] };
+    });
+    return clientModules.extract.extractClientRecords(matrix, { sheetName: sheetName, firstDataRow: 1, lastDataRow: null, carryProperty: false }, view);
+  }
+  bind(clientFields, 'tenant_name', currentColumns, 'occupier');
+  clientModules.mirror.applyMirror(clientFields, previousColumns, 'Data', 0, { force: true });
+  const clientCompared = clientModules.engine.compareRecords(
+    recordsFrom(currentModel, 'Tenancy Schedule', clientFields, 'currentMapping').records,
+    recordsFrom(previousModel, 'Data', clientFields, 'previousMapping').records,
+    clientFields.filter(function (field) { return field.role !== 'identifier' && field.currentMapping.columnIndex != null && field.previousMapping.columnIndex != null; }),
+    'previous'
+  );
+  const propertyA = clientCompared.rows.filter(function (row) { return row.propertyId === 'A' && row.unitId === '001' && row.status !== 'missing'; });
+  assert(propertyA.length === 1 && propertyA[0].status === 'unchanged', 'equivalent tenant, date and rent values are unchanged ' + propertyA.map(function (row) { return row.status; }).join(','));
+  const duplicateCurrent = recordsFrom(currentModel, 'Tenancy Schedule', clientFields, 'currentMapping').records.slice();
+  duplicateCurrent.push(Object.assign({}, duplicateCurrent[0], { sourceRow: 9 }));
+  const ambiguous = clientModules.engine.compareRecords(duplicateCurrent, recordsFrom(previousModel, 'Data', clientFields, 'previousMapping').records, [], 'previous');
+  assert(ambiguous.rows.filter(function (row) { return row.key === duplicateCurrent[0].key; }).every(function (row) { return row.status === 'ambiguous'; }), 'duplicate composite keys are ambiguous on both sides');
+
+  const aePropertyBytes = makeWorkbook(propertyRefs, [propertyMap('Alpha', 'Offices', { 'General|External ID': 'P1' })]);
+  const aeUnitBytes = makeWorkbook(unitRefs, [unitMap('Alpha', 'U1', 'Tenant A', { 'General|Lease Expiry': new Date(2029, 11, 31), 'General|Contracted Rent': 1000, 'Variable|Next Review': new Date(2027, 0, 1) })]);
+  const aePropertyParsed = await parseBuffer(aePropertyBytes, 'ae-property.xlsx', 'property');
+  const aeUnitParsed = await parseBuffer(aeUnitBytes, 'ae-unit.xlsx', 'unit');
+  const aeFields = clientModules.fields.defaultComparisonFields();
+  clientModules.ae.applyAeDefaults(aeFields, aePropertyParsed, aeUnitParsed);
+  assert(aeFields.filter(function (field) { return field.id === 'review_date'; })[0].aeMapping.section === 'Variable', 'AE review mapping is populated from the parsed unit file');
+  const aeRecords = clientModules.ae.buildAeRecords(aePropertyParsed, aeUnitParsed, aeFields);
+  assert(aeRecords.records.some(function (record) { return record.propertyId === 'P1' && record.unitId === 'U1' && record.values.contracted_rent.comparable === 1000; }), 'AE records use the property external id and unit suite');
+  const clientWorkbook = clientModules.exporter.buildComparisonWorkbook(clientCompared, { fields: clientFields, currentSheet: 'Tenancy Schedule', previousSheet: 'Data' });
+  assert(clientWorkbook.SheetNames.length === 2 && clientWorkbook.SheetNames[0] === 'TS Comparison' && clientWorkbook.SheetNames[1] === 'Change Summary', 'client comparison export contains only TS Comparison and Change Summary');
+
+  function fillOf(cell) {
+    return cell && cell.s && cell.s.fill && cell.s.fill.fgColor && cell.s.fill.fgColor.rgb;
+  }
+  function fontOf(cell) {
+    return (cell && cell.s && cell.s.font) || {};
+  }
+  function interpreted(raw, type, display) {
+    return clientModules.values.interpretValue(raw, type, display == null ? raw : display);
+  }
+  function record(propertyId, unitId, values) {
+    return { propertyId: propertyId, unitId: unitId, values: values };
+  }
+  const tenantA = interpreted('Tenant A', 'text', 'Tenant A');
+  const tenantB = interpreted('Tenant B', 'text', 'Tenant B');
+  const end2028 = interpreted('31/12/2028', 'date', '31/12/2028');
+  const end2030 = interpreted('31/12/2030', 'date', '31/12/2030');
+  const rent100 = interpreted(100000, 'currency', '£100,000');
+  const rent125 = interpreted(125000, 'currency', '£125,000');
+  const selectedFields = [
+    { id: 'tenant_name', label: 'Tenant Name', type: 'text', role: 'compare' },
+    { id: 'lease_end', label: 'Lease End', type: 'date', role: 'compare' },
+    { id: 'contracted_rent', label: 'Contracted Rent', type: 'currency', role: 'compare' },
+  ];
+  const sameTenant = interpreted('Tenant A', 'text', 'Tenant A');
+  const exportResult = {
+    mode: 'previous',
+    fields: selectedFields,
+    rows: [
+      {
+        status: 'changed', propertyId: '001', unitId: '011 A',
+        differences: [
+          { fieldId: 'tenant_name', label: 'Tenant Name' },
+          { fieldId: 'lease_end', label: 'Lease End' },
+          { fieldId: 'contracted_rent', label: 'Contracted Rent' },
+        ],
+        left: record('001', '011 A', { tenant_name: tenantB, lease_end: end2030, contracted_rent: rent125 }),
+        right: record('001', '011 A', { tenant_name: tenantA, lease_end: end2028, contracted_rent: rent100 }),
+      },
+      {
+        status: 'unchanged', propertyId: '010', unitId: '002',
+        differences: [],
+        left: record('010', '002', { tenant_name: sameTenant, lease_end: end2030, contracted_rent: rent100 }),
+        right: record('010', '002', { tenant_name: sameTenant, lease_end: end2030, contracted_rent: rent100 }),
+      },
+      {
+        status: 'currentOnly', propertyId: '020', unitId: '003', differences: [],
+        left: record('020', '003', { tenant_name: tenantB, lease_end: end2030, contracted_rent: rent125 }),
+        right: null,
+      },
+      {
+        status: 'comparisonOnly', propertyId: '030', unitId: '004', differences: [],
+        left: null,
+        right: record('030', '004', { tenant_name: tenantA, lease_end: end2028, contracted_rent: rent100 }),
+      },
+      {
+        status: 'ambiguous', propertyId: '040', unitId: '001', differences: [],
+        left: record('040', '001', { tenant_name: tenantA, lease_end: taw, contracted_rent: rent100 }),
+        right: null,
+      },
+      {
+        status: 'ambiguous', propertyId: '040', unitId: '001', differences: [],
+        left: null,
+        right: record('040', '001', { tenant_name: tenantB, lease_end: tawAgain, contracted_rent: rent125 }),
+      },
+      {
+        status: 'missing', propertyId: '050', unitId: '', missingReason: 'Unit ID is blank', differences: [],
+        left: { propertyId: '005', unitId: '', values: {} },
+        right: null,
+      },
+    ],
+  };
+  const styledBook = clientModules.exporter.buildComparisonWorkbook(exportResult);
+  const comparison = styledBook.Sheets['TS Comparison'];
+  const summarySheet = styledBook.Sheets['Change Summary'];
+  const headers = ['A1', 'B1', 'C1', 'D1', 'E1', 'F1', 'G1', 'H1'].map(function (addr) { return comparison[addr] && comparison[addr].v; });
+  assert(headers.join('|') === 'Status|Property|Unit|Version|Changes|Tenant Name|Lease End|Contracted Rent', 'dynamic fields follow the selected comparison order ' + headers.join('|'));
+  assert(comparison['A2'].v === 'CHANGED' && comparison['D2'].v === 'CURRENT' && comparison['E2'].v === 'Tenant Name; Lease End; Contracted Rent', 'the current row carries uppercase status and semicolon-separated changes');
+  assert(comparison['A3'].v === '' && comparison['E3'].v === '' && comparison['B3'].v === '001' && comparison['D3'].v === 'PREVIOUS', 'the previous row repeats the identifiers and leaves status and changes blank');
+  assert(fillOf(comparison['A2']) === 'F7F9FC' && fontOf(comparison['A2']).name === 'Calibri' && fontOf(comparison['A2']).sz === 10 && fontOf(comparison['A2']).bold === true, 'current rows are bold Calibri 10 on #F7F9FC');
+  assert(fillOf(comparison['A3']) === 'FFFFFF' && fontOf(comparison['A3']).bold === false && fontOf(comparison['A3']).sz === 10, 'previous rows are regular Calibri 10 on white');
+  assert(fillOf(comparison['F2']) === 'FFF3BF' && fillOf(comparison['F3']) === 'FFF3BF' && fillOf(comparison['G2']) === 'FFF3BF' && fillOf(comparison['G3']) === 'FFF3BF' && fillOf(comparison['H2']) === 'FFF3BF' && fillOf(comparison['H3']) === 'FFF3BF', 'changed cells are highlighted on both versions');
+  assert(fillOf(comparison['A1']) === '002060' && fontOf(comparison['A1']).color.rgb === 'FFFFFF' && fontOf(comparison['A1']).name === 'Calibri' && fontOf(comparison['A1']).sz === 11 && fontOf(comparison['A1']).bold === true && comparison['A1'].s.alignment.wrapText === true, 'comparison headers use #002060 and bold white Calibri 11');
+  assert(!fontOf(comparison['H2']).color && !fontOf(comparison['H3']).color, 'changed values do not use red or green font colours');
+  assert(comparison['H2'].t === 'n' && comparison['H2'].v === 125000 && comparison['H2'].z === '\u00a3#,##0;-\u00a3#,##0', 'contracted rent is a number with the annual currency format');
+  assert(comparison['G2'].t === 'n' && comparison['G2'].z === 'dd/mm/yyyy' && comparison['G2'].v === clientModules.values.excelDateSerial(new Date(end2030.comparable)), 'lease end is an Excel date serial for the same calendar day');
+  assert(comparison['B2'].t === 's' && comparison['B2'].v === '001' && comparison['C2'].v === '011 A', 'identifiers stay text, including leading zeroes');
+  assert(comparison['A4'].v === 'UNCHANGED' && comparison['E4'].v === '' && comparison['A5'].v === '' && fillOf(comparison['F4']) === 'F7F9FC' && fillOf(comparison['F5']) === 'FFFFFF', 'an unchanged pair has blank changes and no yellow cells');
+  assert(comparison['A6'].v === 'NEW' && comparison['D6'].v === 'CURRENT' && comparison['E6'].v === '' && comparison['A7'].v === 'REMOVED' && comparison['D7'].v === 'PREVIOUS' && comparison['B7'].v === '030', 'new and removed tenancies export only the available side');
+  assert(comparison['A8'].v === 'AMBIGUOUS' && comparison['D8'].v === 'CURRENT' && comparison['E8'].v === 'Ambiguous match key' && comparison['A9'].v === 'AMBIGUOUS' && comparison['D9'].v === 'PREVIOUS' && comparison['G8'].v === 'TAW' && comparison['G9'].v === 'TAW', 'ambiguous records stay separate and keep non-date text');
+  assert(comparison['A10'].v === 'MISSING' && comparison['E10'].v === 'Unit ID is blank', 'missing identifier exceptions remain in the workbook');
+  const bodyVersions = [];
+  Object.keys(comparison).forEach(function (addr) {
+    if (addr.charAt(0) === 'D' && addr !== 'D1' && comparison[addr]) bodyVersions.push(comparison[addr].v);
+  });
+  assert(bodyVersions.filter(function (value) { return value === 'CURRENT'; }).length === 5 && bodyVersions.filter(function (value) { return value === 'PREVIOUS'; }).length === 4, 'matched pairs stay together and unmatched records are not duplicated ' + bodyVersions.join(','));
+  assert(comparison['!cols'][0].wch === 10 && comparison['!cols'][4].wch === 10 && comparison['!cols'][5].wch === 13 && comparison['!cols'][6].wch === 11 && comparison['!cols'][7].wch === 17, 'column widths follow the AE label-based widths');
+  assert(comparison['!autofilter'].ref === comparison['!ref'] && summarySheet['!autofilter'].ref === summarySheet['!ref'], 'both worksheets have AutoFilter across their used range');
+  assert(summarySheet['A1'].v === 'Status' && summarySheet['D1'].v === 'Changed Fields' && !summarySheet['E1'], 'Change Summary has exactly four columns');
+  assert(summarySheet['A2'].v === 'CHANGED' && summarySheet['D2'].v === 'Tenant Name; Lease End; Contracted Rent' && summarySheet['A3'].v === 'UNCHANGED' && summarySheet['D3'].v === '', 'Change Summary has one row per logical result and a blank unchanged field list');
+  assert(fillOf(summarySheet['A1']) === '002060' && !summarySheet['A2'].s, 'Change Summary body cells stay unstyled');
+  const revised = clientModules.exporter.buildComparisonWorkbook({
+    mode: 'previous',
+    fields: [
+      { id: 'tenant_name', label: 'Tenant Name', type: 'text', role: 'compare' },
+      { id: 'contracted_rent', label: 'Contracted Rent', type: 'currency', role: 'compare' },
+      { id: 'market_rent', label: 'Market Rent', type: 'currency', role: 'compare' },
+    ],
+    rows: exportResult.rows.slice(0, 1),
+  });
+  const revisedHeaders = ['A1', 'B1', 'C1', 'D1', 'E1', 'F1', 'G1', 'H1'].map(function (addr) { return revised.Sheets['TS Comparison'][addr] && revised.Sheets['TS Comparison'][addr].v; });
+  assert(revisedHeaders.join('|') === 'Status|Property|Unit|Version|Changes|Tenant Name|Contracted Rent|Market Rent', 'removing and reordering fields changes the exported columns');
+  const aeExport = clientModules.exporter.buildComparisonWorkbook({
+    mode: 'ae',
+    fields: selectedFields.slice(0, 1),
+    rows: [
+      { status: 'currentOnly', propertyId: 'P', unitId: '1', differences: [], left: record('P', '1', { tenant_name: tenantB }), right: null },
+      { status: 'comparisonOnly', propertyId: 'P', unitId: '2', differences: [], left: null, right: record('P', '2', { tenant_name: tenantA }) },
+      { status: 'changed', propertyId: 'P', unitId: '3', differences: [{ fieldId: 'tenant_name', label: 'Tenant Name' }], left: record('P', '3', { tenant_name: tenantB }), right: record('P', '3', { tenant_name: tenantA }) },
+    ],
+  });
+  const aeSheet = aeExport.Sheets['TS Comparison'];
+  assert(aeSheet['A2'].v === 'CLIENT ONLY' && aeSheet['D2'].v === 'CLIENT' && aeSheet['A3'].v === 'AE ONLY' && aeSheet['D3'].v === 'AE' && aeSheet['D4'].v === 'CLIENT' && aeSheet['D5'].v === 'AE', 'client versus AE uses CLIENT and AE labels');
+  const preservedAe = buildCompareWorkbook({
+    columns: [{ id: 'tenant_name', label: 'Tenant Name' }, { id: 'contracted_rent_pa', label: 'Contracted Rent (pa)' }],
+    pairs: [
+      {
+        status: 'new', propertyName: 'Beta', unitName: '002', changedFields: [], changedLabels: ['New unit'],
+        current: { values: { tenant_name: 'New tenant', contracted_rent_pa: 500 } }, previous: null,
+      },
+      {
+        status: 'changed', propertyName: 'Alpha', unitName: '001', changedFields: ['tenant_name'], changedLabels: ['Tenant Name'],
+        current: { values: { tenant_name: 'B', contracted_rent_pa: 125000 } },
+        previous: { values: { tenant_name: 'A', contracted_rent_pa: 100000 } },
+      },
+    ],
+  });
+  const preservedSheet = preservedAe.Sheets['TS Comparison'];
+  assert(preservedAe.SheetNames.join('|') === 'TS Comparison|Change Summary', 'AE Valuation Change still exports the same two worksheets');
+  assert(preservedSheet['A2'].v === 'NEW' && preservedSheet['E2'].v === 'New unit' && preservedSheet['D3'].v === 'PREVIOUS' && fillOf(preservedSheet['A2']) === 'F3FAF6' && fillOf(preservedSheet['A3']) === 'F3FAF6', 'AE new units still occupy two tinted rows');
+  assert(preservedSheet['A4'].v === 'CHANGED' && preservedSheet['E4'].v === 'Tenant Name' && fillOf(preservedSheet['F4']) === 'FFF3BF' && fillOf(preservedSheet['F5']) === 'FFF3BF' && preservedSheet['G4'].z === '\u00a3#,##0', 'AE changed cells, labels and currency formats are unchanged');
+  assert(preservedAe.Sheets['Change Summary']['A2'].v === 'NEW' && preservedAe.Sheets['Change Summary']['D2'].v === 'New unit' && preservedAe.Sheets['Change Summary']['D3'].v === 'Tenant Name', 'AE Change Summary contents are unchanged');
+  const augustBook = clientModules.exporter.buildComparisonWorkbook({
+    mode: 'previous',
+    fields: [{ id: 'lease_end', label: 'Lease End', type: 'date', role: 'compare' }],
+    rows: [{
+      status: 'unchanged', propertyId: 'P', unitId: '1', differences: [],
+      left: record('P', '1', { lease_end: clientModules.values.interpretValue(new Date(2022, 7, 1), 'date', '01/08/2022') }),
+      right: record('P', '1', { lease_end: clientModules.values.interpretValue(new Date(2022, 7, 1), 'date', '01/08/2022') }),
+    }],
+  });
+  const augustCell = augustBook.Sheets['TS Comparison'].F2;
+  assert(augustCell.v === augustSerial && augustCell.z === 'dd/mm/yyyy', '1 August 2022 exports as that Excel date serial');
+  const augustRoundTrip = XLSX.read(XLSX.write(augustBook, { type: 'buffer', bookType: 'xlsx', cellDates: true }), { type: 'buffer', cellDates: true });
+  const augustRead = augustRoundTrip.Sheets['TS Comparison'].F2.v;
+  assert(augustRead instanceof Date && augustRead.getFullYear() === 2022 && augustRead.getMonth() === 7 && augustRead.getDate() === 1, 'reading the exported date back keeps 1 August 2022');
+
+  function mergedBook(sheets) {
+    const book = XLSX.utils.book_new();
+    Object.keys(sheets).forEach(function (name) {
+      const spec = sheets[name];
+      const sheet = XLSX.utils.aoa_to_sheet(spec.rows, { cellDates: true });
+      if (spec.merges && spec.merges.length) sheet['!merges'] = spec.merges;
+      XLSX.utils.book_append_sheet(book, sheet, name);
+    });
+    return XLSX.write(book, { type: 'array', bookType: 'xlsx', cellDates: true });
+  }
+  function cellText(matrix, rowIndex, columnIndex) {
+    const cell = matrix.rows[rowIndex] && matrix.rows[rowIndex][columnIndex];
+    return cell && String(cell.text || '').trim() ? String(cell.text).trim() : '';
+  }
+  const mergedModel = clientModules.workbook.readClientWorkbook(mergedBook({
+    Schedule: {
+      rows: [
+        ['Lease Information', null, null, null, 'Rent'],
+        ['Property ID', 'Unit ID', 'Tenant Name', 'Notes', 'Contracted Rent', 'Marker'],
+        ['Property 001', 'Unit 001', 'Tenant A', null, 100, 'keep'],
+        [null, 'Unit 002', null, null, 200, null],
+        [null, 'Unit 003', null, null, 300, null],
+        [null, 'Unit 004', 'Tenant B', null, null, null],
+        ['Property 002', 'Unit 001', 'Solo', 40000, null, null],
+      ],
+      merges: [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: 3 } },
+        { s: { r: 2, c: 0 }, e: { r: 5, c: 0 } },
+        { s: { r: 2, c: 2 }, e: { r: 4, c: 2 } },
+        { s: { r: 6, c: 3 }, e: { r: 6, c: 4 } },
+      ],
+    },
+    Other: {
+      rows: [
+        ['Property ID', 'Unit ID', 'Rent'],
+        ['P9', 'U1', 10],
+        [null, 'U2', 20],
+      ],
+      merges: [{ s: { r: 1, c: 0 }, e: { r: 2, c: 0 } }],
+    },
+    Plain: {
+      rows: [
+        ['Property ID', 'Unit ID', 'Rent'],
+        ['P', 'U', 5],
+        [null, null, null],
+      ],
+    },
+    Blocks: {
+      rows: [
+        ['Block', null],
+        [null, 'Beside'],
+      ],
+      merges: [{ s: { r: 0, c: 0 }, e: { r: 1, c: 1 } }],
+    },
+  }), 'merged.xlsx');
+  const originalSchedule = mergedModel.workbook.Sheets.Schedule;
+  const mergeSnapshot = JSON.stringify(originalSchedule['!merges']);
+  const mergedMatrix = clientModules.workbook.getSheetMatrix(mergedModel, 'Schedule');
+  assert(JSON.stringify(originalSchedule['!merges']) === mergeSnapshot && originalSchedule.A3.v === 'Property 001' && !originalSchedule.A4, 'unmerging leaves the uploaded worksheet and its merge metadata unchanged');
+  assert(cellText(mergedMatrix, 2, 0) === 'Property 001' && cellText(mergedMatrix, 3, 0) === 'Property 001' && cellText(mergedMatrix, 5, 0) === 'Property 001', 'a vertically merged property id is repeated on each covered unit row');
+  assert(cellText(mergedMatrix, 2, 2) === 'Tenant A' && cellText(mergedMatrix, 4, 2) === 'Tenant A' && cellText(mergedMatrix, 5, 2) === 'Tenant B', 'a vertically merged tenant name fills only its own merge');
+  assert(cellText(mergedMatrix, 2, 3) === '' && cellText(mergedMatrix, 5, 4) === '', 'blank cells outside a merge stay blank');
+  assert(mergedMatrix.rows[6][3] && mergedMatrix.rows[6][3].value === 40000 && cellText(mergedMatrix, 6, 4) === '', 'a horizontally merged amount stays on its anchor column');
+  assert(clientModules.workbook.suggestHeader(mergedMatrix).headerRow === 1, 'a horizontal section heading is not chosen instead of the detailed header row');
+  const mergedColumns = clientModules.workbook.columnCatalogue(mergedMatrix, 1, null);
+  const sectionAsHeader = clientModules.workbook.columnCatalogue(mergedMatrix, 0, null);
+  assert(mergedColumns[0].rawHeader === 'Property ID' && mergedColumns[0].sectionHeading === 'Lease Information' && mergedColumns[4].rawHeader === 'Contracted Rent' && mergedColumns[4].sectionHeading === '', 'a horizontal section heading stays context and does not replace the column headings');
+  assert(sectionAsHeader[0].rawHeader === 'Lease Information' && sectionAsHeader[1].rawHeader === '' && sectionAsHeader[3].rawHeader === '', 'a horizontal heading is not copied into the other columns it spans');
+  assert(mergedColumns[5].columnLetter === 'F' && cellText(mergedMatrix, 2, 5) === 'keep', 'column letters and unrelated cell values stay in place');
+  const otherMatrix = clientModules.workbook.getSheetMatrix(mergedModel, 'Other');
+  const plainMatrix = clientModules.workbook.getSheetMatrix(mergedModel, 'Plain');
+  const blockMatrix = clientModules.workbook.getSheetMatrix(mergedModel, 'Blocks');
+  assert(cellText(otherMatrix, 1, 0) === 'P9' && cellText(otherMatrix, 2, 0) === 'P9' && cellText(mergedMatrix, 2, 0) === 'Property 001', 'each worksheet is unmerged from its own merge ranges');
+  assert(cellText(plainMatrix, 1, 0) === 'P' && cellText(plainMatrix, 2, 0) === '' && plainMatrix.horizontalMerges.length === 0, 'a worksheet with no merges keeps genuine blank cells');
+  assert(cellText(blockMatrix, 0, 0) === 'Block' && cellText(blockMatrix, 1, 0) === 'Block' && cellText(blockMatrix, 0, 1) === '' && cellText(blockMatrix, 1, 1) === 'Beside', 'a rectangular merge fills down its anchor column only');
+  mergedMatrix.rows[2][5].text = 'SENTINEL';
+  assert(clientModules.workbook.getSheetMatrix(mergedModel, 'Schedule').rows[2][5].text === 'SENTINEL', 'the unmerged worksheet is cached for later preview and extraction');
+  mergedMatrix.rows[2][5].text = 'keep';
+  const previousMerged = clientModules.workbook.readClientWorkbook(mergedBook({
+    Previous: {
+      rows: [
+        ['Property ID', 'Unit ID', 'Tenant Name', 'Contracted Rent'],
+        ['Property 001', 'Unit 001', 'Tenant A', 100],
+        [null, 'Unit 002', 'Tenant A', 250],
+        [null, 'Unit 003', 'TENANT A', 300],
+        [null, 'Unit 004', 'Tenant B', null],
+      ],
+      merges: [{ s: { r: 1, c: 0 }, e: { r: 4, c: 0 } }],
+    },
+  }), 'previous-merged.xlsx');
+  const previousMergedSheet = clientModules.workbook.getSheetMatrix(previousMerged, 'Previous');
+  const previousMergedColumns = clientModules.workbook.columnCatalogue(previousMergedSheet, 0, null);
+  const mergedFields = clientModules.fields.defaultComparisonFields();
+  function mapMerged(list, id, columns, heading, side, sheetName, headerRow) {
+    const column = columns.filter(function (item) { return item.normalizedPrimary === heading; })[0];
+    list.filter(function (item) { return item.id === id; })[0][side] = clientModules.fields.mappingFromColumn(column, 'manual', sheetName, headerRow);
+  }
+  mapMerged(mergedFields, 'property_id', mergedColumns, 'property id', 'currentMapping', 'Schedule', 1);
+  mapMerged(mergedFields, 'unit_id', mergedColumns, 'unit id', 'currentMapping', 'Schedule', 1);
+  mapMerged(mergedFields, 'tenant_name', mergedColumns, 'tenant name', 'currentMapping', 'Schedule', 1);
+  mapMerged(mergedFields, 'contracted_rent', mergedColumns, 'contracted rent', 'currentMapping', 'Schedule', 1);
+  mapMerged(mergedFields, 'property_id', previousMergedColumns, 'property id', 'previousMapping', 'Previous', 0);
+  mapMerged(mergedFields, 'unit_id', previousMergedColumns, 'unit id', 'previousMapping', 'Previous', 0);
+  mapMerged(mergedFields, 'tenant_name', previousMergedColumns, 'tenant name', 'previousMapping', 'Previous', 0);
+  mapMerged(mergedFields, 'contracted_rent', previousMergedColumns, 'contracted rent', 'previousMapping', 'Previous', 0);
+  const currentMergedExtract = clientModules.extract.extractClientRecords(mergedMatrix, { sheetName: 'Schedule', firstDataRow: 2, lastDataRow: null, carryProperty: false }, mergedFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  }));
+  const previousMergedExtract = clientModules.extract.extractClientRecords(previousMergedSheet, { sheetName: 'Previous', firstDataRow: 1, lastDataRow: null, carryProperty: false }, mergedFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.previousMapping };
+  }));
+  assert(currentMergedExtract.records.filter(function (record) { return record.propertyId === 'Property 001'; }).length === 4 && previousMergedExtract.records.filter(function (record) { return record.propertyId === 'Property 001'; }).length === 4, 'both schedules expose every unit under a merged property id');
+  assert(currentMergedExtract.records.filter(function (record) { return record.propertyId === 'Property 002'; })[0].values.contracted_rent.state === 'blank', 'the comparison does not inherit a horizontally merged amount');
+  const mergedCompared = clientModules.engine.compareRecords(currentMergedExtract.records, previousMergedExtract.records, mergedFields.filter(function (field) {
+    return field.role !== 'identifier' && field.currentMapping.columnIndex != null && field.previousMapping.columnIndex != null;
+  }), 'previous');
+  const mergedUnit2 = mergedCompared.rows.filter(function (row) { return row.propertyId === 'Property 001' && row.unitId === 'Unit 002'; })[0];
+  const mergedUnit1 = mergedCompared.rows.filter(function (row) { return row.propertyId === 'Property 001' && row.unitId === 'Unit 001'; })[0];
+  assert(mergedUnit1 && mergedUnit1.status === 'unchanged' && mergedUnit2 && mergedUnit2.status === 'changed', 'comparison uses the unmerged property and unit rows ' + mergedCompared.rows.map(function (row) { return row.unitId + ':' + row.status; }).join(','));
+  const parserSource = readFileSync(resolve(root, 'src/excel/parser.js'), 'utf8');
+  assert(parserSource.indexOf('normaliseMergedCells') === -1, 'the AE parser does not use client worksheet unmerging');
+
+  function multiTableRows() {
+    const rows = [
+      [null, null, 'Portfolio title', null],
+      [null, null, 'Valuation date 30 September 2026', null],
+      [null, null, null, null],
+    ];
+    ['A', 'B', 'C'].forEach(function (property) {
+      rows.push(['Property ID', 'Unit ID', 'Tenant Name', 'Contracted Rent']);
+      for (var unit = 1; unit <= 6; unit += 1) rows.push([property, 'U' + unit, 'Tenant ' + property + unit, unit * 1000]);
+      rows.push([null, null, null, null], [null, null, null, null], [null, null, null, null]);
+    });
+    return rows;
+  }
+  const multiModel = clientModules.workbook.readClientWorkbook(mergedBook({ Tables: { rows: multiTableRows() } }), 'tables.xlsx');
+  const multiMatrix = clientModules.workbook.getSheetMatrix(multiModel, 'Tables');
+  const multiHeader = clientModules.workbook.suggestHeader(multiMatrix).headerRow;
+  const multiColumns = clientModules.workbook.columnCatalogue(multiMatrix, multiHeader, null);
+  const multiFields = clientModules.fields.defaultComparisonFields();
+  mapMerged(multiFields, 'property_id', multiColumns, 'property id', 'currentMapping', 'Tables', multiHeader);
+  mapMerged(multiFields, 'unit_id', multiColumns, 'unit id', 'currentMapping', 'Tables', multiHeader);
+  mapMerged(multiFields, 'tenant_name', multiColumns, 'tenant name', 'currentMapping', 'Tables', multiHeader);
+  mapMerged(multiFields, 'contracted_rent', multiColumns, 'contracted rent', 'currentMapping', 'Tables', multiHeader);
+  const multiView = multiFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  });
+  const multiExtract = clientModules.extract.extractClientRecords(multiMatrix, { sheetName: 'Tables', carryProperty: false }, multiView);
+  const multiProperties = {};
+  multiExtract.records.forEach(function (record) { multiProperties[record.propertyId] = true; });
+  assert(multiExtract.records.length === 18 && multiProperties.A && multiProperties.B && multiProperties.C && multiExtract.excludedHeaders === 3 && !multiExtract.records.some(function (record) { return record.propertyId === 'Property ID'; }), 'three vertical tables are scanned from row 1 without header configuration ' + multiExtract.records.length + '/' + multiExtract.excludedHeaders);
+  const firstRowModel = clientModules.workbook.readClientWorkbook(mergedBook({ Only: { rows: [['P1', 'U1', 'Tenant A', 100]] } }), 'row1.xlsx');
+  const firstMatrix = clientModules.workbook.getSheetMatrix(firstRowModel, 'Only');
+  const firstColumns = clientModules.workbook.columnCatalogue(firstMatrix, 0, null);
+  const firstFields = clientModules.fields.defaultComparisonFields();
+  mapMerged(firstFields, 'property_id', firstColumns, 'p1', 'currentMapping', 'Only', 0);
+  mapMerged(firstFields, 'unit_id', firstColumns, 'u1', 'currentMapping', 'Only', 0);
+  const firstExtract = clientModules.extract.extractClientRecords(firstMatrix, { sheetName: 'Only', carryProperty: false }, firstFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  }));
+  assert(firstExtract.records.length === 1 && firstExtract.records[0].sourceRow === 1 && firstExtract.records[0].propertyId === 'P1' && firstExtract.excludedHeaders === 0, 'a tenancy on row 1 is kept');
+  const duplicateRows = [
+    ['Property ID', 'Unit ID', 'Tenant Name', 'Contracted Rent'],
+    ['Property ID', 'Unit ID', 'Tenant Name', 'Contracted Rent'],
+    ['A', '001', 'Tenant A', 10],
+    ['A', '001', 'Tenant B', 12],
+    ['B', '002', 'Tenant C', 20],
+  ];
+  const duplicateModel = clientModules.workbook.readClientWorkbook(mergedBook({ Dup: { rows: duplicateRows } }), 'dup.xlsx');
+  const duplicateMatrix = clientModules.workbook.getSheetMatrix(duplicateModel, 'Dup');
+  const duplicateColumns = clientModules.workbook.columnCatalogue(duplicateMatrix, 0, null);
+  const duplicateFields = clientModules.fields.defaultComparisonFields();
+  mapMerged(duplicateFields, 'property_id', duplicateColumns, 'property id', 'currentMapping', 'Dup', 0);
+  mapMerged(duplicateFields, 'unit_id', duplicateColumns, 'unit id', 'currentMapping', 'Dup', 0);
+  mapMerged(duplicateFields, 'tenant_name', duplicateColumns, 'tenant name', 'currentMapping', 'Dup', 0);
+  const duplicateExtract = clientModules.extract.extractClientRecords(duplicateMatrix, { sheetName: 'Dup', carryProperty: false }, duplicateFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  }));
+  const duplicateCompared = clientModules.engine.compareRecords(duplicateExtract.records, [{ key: clientModules.values.compositeKey('A', '001'), propertyId: 'A', unitId: '001', missing: false, values: {} }], [], 'previous');
+  assert(duplicateExtract.excludedHeaders === 2 && duplicateExtract.records.filter(function (record) { return record.propertyId === 'A' && record.unitId === '001'; }).length === 2 && duplicateCompared.rows.filter(function (row) { return row.propertyId === 'A' && row.unitId === '001'; }).every(function (row) { return row.status === 'ambiguous'; }), 'repeated headers are excluded and genuine duplicate keys stay ambiguous');
+  const zeroModel = clientModules.workbook.readClientWorkbook(mergedBook({ Zero: { rows: [['Property ID', 'Unit ID', 'Tenant Name'], ['Property ID', 'Unit ID', 'Tenant Name'], [0, 0, 'Zero Tenant']] } }), 'zero.xlsx');
+  const zeroMatrix = clientModules.workbook.getSheetMatrix(zeroModel, 'Zero');
+  const zeroColumns = clientModules.workbook.columnCatalogue(zeroMatrix, 0, null);
+  const zeroFields = clientModules.fields.defaultComparisonFields();
+  mapMerged(zeroFields, 'property_id', zeroColumns, 'property id', 'currentMapping', 'Zero', 0);
+  mapMerged(zeroFields, 'unit_id', zeroColumns, 'unit id', 'currentMapping', 'Zero', 0);
+  mapMerged(zeroFields, 'tenant_name', zeroColumns, 'tenant name', 'currentMapping', 'Zero', 0);
+  const zeroExtract = clientModules.extract.extractClientRecords(zeroMatrix, { sheetName: 'Zero', carryProperty: false }, zeroFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  }));
+  assert(zeroExtract.records.length === 1 && zeroExtract.records[0].propertyId === '0' && zeroExtract.records[0].unitId === '0', 'numeric zero identifiers are retained');
+  const carryRows = [
+    ['Property ID', 'Unit ID', 'Tenant Name'],
+    ['Property ID', 'Unit ID', 'Tenant Name'],
+    ['A', '001', 'Tenant A'],
+    [null, '002', 'Tenant B'],
+    [null, null, null],
+    [null, '003', 'Tenant C'],
+  ];
+  const carryModel = clientModules.workbook.readClientWorkbook(mergedBook({ Carry: { rows: carryRows } }), 'carry.xlsx');
+  const carryMatrix = clientModules.workbook.getSheetMatrix(carryModel, 'Carry');
+  const carryColumns = clientModules.workbook.columnCatalogue(carryMatrix, 0, null);
+  const carryFields = clientModules.fields.defaultComparisonFields();
+  mapMerged(carryFields, 'property_id', carryColumns, 'property id', 'currentMapping', 'Carry', 0);
+  mapMerged(carryFields, 'unit_id', carryColumns, 'unit id', 'currentMapping', 'Carry', 0);
+  mapMerged(carryFields, 'tenant_name', carryColumns, 'tenant name', 'currentMapping', 'Carry', 0);
+  const carryView = carryFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  });
+  const carryOff = clientModules.extract.extractClientRecords(carryMatrix, { sheetName: 'Carry', carryProperty: false }, carryView);
+  const carryOn = clientModules.extract.extractClientRecords(carryMatrix, { sheetName: 'Carry', carryProperty: true }, carryView);
+  assert(carryOff.records.length === 1 && carryOn.records.length === 2 && carryOn.records[1].propertyId === 'A' && carryOn.records[1].unitId === '002' && !carryOn.records.some(function (record) { return record.unitId === '003'; }), 'property carry stays inside one table and does not cross a blank row');
+  const headingRows = [
+    ['Centre', 'Unit No.', 'Tenant', 'Contracted Rent'],
+    ['Site A', '6', 'Tenant A', 100000],
+    ['Site A', '9', 'Tenant B', 120000],
+  ];
+  const headingModel = clientModules.workbook.readClientWorkbook(mergedBook({ Schedule: { rows: headingRows } }), 'heading.xlsx');
+  const headingMatrix = clientModules.workbook.getSheetMatrix(headingModel, 'Schedule');
+  const headingColumns = clientModules.workbook.columnCatalogue(headingMatrix, 0, null);
+  const headingFields = clientModules.fields.defaultComparisonFields();
+  mapMerged(headingFields, 'property_id', headingColumns, 'centre', 'currentMapping', 'Schedule', 0);
+  mapMerged(headingFields, 'unit_id', headingColumns, 'unit no.', 'currentMapping', 'Schedule', 0);
+  mapMerged(headingFields, 'tenant_name', headingColumns, 'tenant', 'currentMapping', 'Schedule', 0);
+  mapMerged(headingFields, 'contracted_rent', headingColumns, 'contracted rent', 'currentMapping', 'Schedule', 0);
+  const headingExtract = clientModules.extract.extractClientRecords(headingMatrix, { sheetName: 'Schedule', carryProperty: false }, headingFields.map(function (field) {
+    return { id: field.id, type: field.type, role: field.role, mapping: field.currentMapping };
+  }));
+  assert(headingExtract.records.length === 2 && headingExtract.excludedHeaders === 1 && headingExtract.excludedHeaderRows[0] === 1 && !headingExtract.records.some(function (record) { return record.propertyId === 'Centre' || record.unitId === 'Unit No.'; }), 'a single spreadsheet header row is excluded when tenancy rows follow it');
+  const presentation = await vite.ssrLoadModule('/src/compare/resultsView.js');
+  const dynamicFields = [
+    { id: 'tenant_name', label: 'Tenant Name', type: 'text' },
+    { id: 'lease_end', label: 'Lease End', type: 'date' },
+    { id: 'contracted_rent', label: 'Contracted Rent', type: 'currency' },
+    { id: 'market_rent', label: 'Market Rent', type: 'currency' },
+  ];
+  function sampleRecord(propertyId, unitId, tenant, rent, end) {
+    return {
+      propertyId: propertyId,
+      unitId: unitId,
+      key: clientModules.values.compositeKey(propertyId, unitId),
+      missing: false,
+      sourceRow: 2,
+      values: {
+        tenant_name: clientModules.values.interpretValue(tenant, 'text', tenant),
+        lease_end: clientModules.values.interpretValue(end, 'date', end),
+        contracted_rent: clientModules.values.interpretValue(rent, 'currency', String(rent)),
+        market_rent: clientModules.values.interpretValue(130000, 'currency', '130000'),
+      },
+    };
+  }
+  const paired = clientModules.engine.compareRecords(
+    [sampleRecord('P001', 'U001', 'Tenant B', 125000, '31/12/2030')],
+    [sampleRecord('P001', 'U001', 'Tenant A', 100000, '31/12/2028')],
+    dynamicFields,
+    'previous'
+  );
+  const pairedChanged = paired.rows.filter(function (row) { return row.status === 'changed'; });
+  const pairedUnchanged = paired.rows.filter(function (row) { return row.status === 'unchanged'; });
+  assert(paired.summary.matched === pairedChanged.length + pairedUnchanged.length && paired.summary.differences === 1 && pairedChanged[0].differences.length === 3, 'changed and unchanged counts reconcile to matched records');
+  assert(pairedChanged[0].differences.map(function (diff) { return diff.label; }).join(', ') === 'Tenant Name, Lease End, Contracted Rent' && pairedChanged[0].differences.filter(function (diff) { return diff.fieldId === 'contracted_rent'; })[0].direction === 'up', 'rent increase is directional and text changes stay in the configured field order');
+  const orderedFields = dynamicFields.filter(function (field) { return field.id !== 'market_rent'; });
+  orderedFields.splice(1, 0, { id: 'area', label: 'Area', type: 'number' });
+  const rerun = clientModules.engine.compareRecords(
+    [Object.assign({}, sampleRecord('P001', 'U001', 'Tenant B', 125000, '31/12/2030'), { values: Object.assign({}, sampleRecord('P001', 'U001', 'Tenant B', 125000, '31/12/2030').values, { area: clientModules.values.interpretValue(1200, 'number', '1200') }) })],
+    [Object.assign({}, sampleRecord('P001', 'U001', 'Tenant A', 100000, '31/12/2028'), { values: Object.assign({}, sampleRecord('P001', 'U001', 'Tenant A', 100000, '31/12/2028').values, { area: clientModules.values.interpretValue(1000, 'number', '1000') }) })],
+    orderedFields,
+    'previous'
+  );
+  assert(rerun.fields.map(function (field) { return field.label; }).join('|') === 'Tenant Name|Area|Lease End|Contracted Rent' && !rerun.fields.some(function (field) { return field.id === 'market_rent'; }), 'results follow the configured field order after a field is removed and another is added');
+  const table = presentation.comparisonTableHtml({
+    columns: rerun.fields.map(function (field) { return { id: field.id, label: field.label }; }),
+    pairs: [{
+      status: 'changed',
+      propertyName: 'P001',
+      unitName: 'U001',
+      propertyKey: 'P001',
+      changedFields: ['tenant_name', 'contracted_rent'],
+      directions: { contracted_rent: 'up' },
+      changesText: 'Tenant Name, Contracted Rent',
+      searchText: 'P001 U001 Tenant A Tenant B',
+      current: { values: { tenant_name: 'Tenant B', contracted_rent: '£125,000', lease_end: '31/12/2030', area: '1,200' } },
+      previous: { values: { tenant_name: 'Tenant A', contracted_rent: '£100,000', lease_end: '31/12/2028', area: '1,000' } },
+    }],
+    identityLabels: { property: 'Property ID', unit: 'Unit ID' },
+    versionLabels: { current: 'CURRENT', previous: 'PREVIOUS' },
+    filter: { status: 'changed', search: 'tenant a' },
+  });
+  assert(table.head.indexOf('Area') > -1 && table.head.indexOf('Market Rent') === -1 && table.head.indexOf('Area') < table.head.indexOf('Lease End'), 'the shared table columns follow the active comparison fields');
+  assert(table.body.indexOf('badge-current') !== -1 && table.body.indexOf('badge-previous') !== -1 && table.body.indexOf('cell-changed cell-up') !== -1 && table.body.indexOf('Tenant B') !== -1 && table.body.indexOf('Tenant A') !== -1, 'a matched tenancy stays paired and highlights the increased rent');
+  const aeTable = presentation.comparisonTableHtml({
+    columns: [{ id: 'tenant_name', label: 'Tenant Name' }],
+    pairs: [{ status: 'new', propertyName: 'P001', unitName: 'U009', propertyKey: 'P001', changedFields: [], changesText: 'Client only', searchText: 'P001', current: { values: { tenant_name: 'Only Client' } }, previous: null }],
+    versionLabels: { current: 'CLIENT', previous: 'AE' },
+    statusLabels: { new: 'CLIENT ONLY', removed: 'AE ONLY', changed: 'DIFFERENCES FOUND', unchanged: 'MATCHED', ambiguous: 'AMBIGUOUS' },
+    filter: { status: 'new' },
+  });
+  assert(aeTable.body.indexOf('CLIENT ONLY') !== -1 && aeTable.body.indexOf('>CLIENT<') !== -1 && aeTable.body.indexOf('REMOVED') === -1, 'client versus AE uses client and AE labels');
+  const styles = readFileSync(resolve(root, 'src/styles.css'), 'utf8');
+  assert(styles.indexOf('.compare-table th {') !== -1 && styles.indexOf('background: var(--navy);') !== -1 && styles.indexOf('#002060') === -1, 'comparison table headers use the application navy');
 
   resetPortfolioBreakdown();
 

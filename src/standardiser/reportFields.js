@@ -218,8 +218,8 @@ function renderBody() {
     '</div>' +
     '<section class="report-panel" data-drop="included">' +
     '<header class="report-panel-head"><div class="report-panel-copy"><div class="report-panel-title"><h3>Included in Report</h3><span class="report-count">' + draftIncluded.length + '</span></div><p>Drag to reorder. Optional fields appear after the four required columns.</p><p class="report-legend">Numeric increases are shown in green; decreases in red.</p></div>' +
-    '<div class="report-order-btns"><button type="button" data-report-action="up" aria-label="Move selected field up"' + upDisabled + '>Up</button>' +
-    '<button type="button" data-report-action="down" aria-label="Move selected field down"' + downDisabled + '>Down</button></div></header>' +
+    '<div class="report-order-btns"><button type="button" class="btn-compact" data-report-action="up" aria-label="Move selected field up"' + upDisabled + '>↑ Up</button>' +
+    '<button type="button" class="btn-compact" data-report-action="down" aria-label="Move selected field down"' + downDisabled + '>↓ Down</button></div></header>' +
     '<ul class="report-list" role="listbox" tabindex="0" aria-label="Included fields">' + renderItems(draftIncluded, 'included') + '</ul>' +
     '</section>' +
     '</div>'

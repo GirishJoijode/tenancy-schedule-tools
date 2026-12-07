@@ -12,6 +12,7 @@ import { setupReportFields } from './standardiser/reportFields.js';
 import { setupUploadGuides } from './standardiser/uploadGuide.js';
 import { setupPortfolioBreakdown } from './ui/portfolioBreakdown.js';
 import { setupAssetQueries } from './ui/assetQueries.js';
+import { setupClientCompare } from './clientCompare/ui.js';
 
 function init() {
   document.querySelectorAll('#schedule-tenancy .dropzone').forEach(setupDropzone);
@@ -20,6 +21,7 @@ function init() {
   setupAssetQueries();
   setupReportFields();
   setupUploadGuides();
+  setupClientCompare();
   setupPropertySummaryTool();
   setupConfigurationTool();
   setupAppModeSwitcher();
